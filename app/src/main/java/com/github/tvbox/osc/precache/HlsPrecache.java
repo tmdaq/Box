@@ -1,5 +1,7 @@
 package com.github.tvbox.osc.precache;
 
+import android.util.Log;
+
 import com.github.tvbox.osc.util.OkGoHelper;
 
 import java.io.File;
@@ -51,6 +53,15 @@ public final class HlsPrecache {
     private final Executor ioExecutor;
     private final AtomicLong sessionSequence = new AtomicLong(System.currentTimeMillis());
 
+    /** 命中与未命中日志的出口。默认写 logcat（tag {@link #LOG_TAG}），测试可以替换。 */
+    interface Logger {
+        void log(String message);
+    }
+
+    /** logcat tag：adb logcat -s HlsPrecache 查看每个分片请求的来源和耗时，以及会话结束时的命中率。 */
+    static final String LOG_TAG = "HlsPrecache";
+    private volatile Logger logger = message -> Log.i(LOG_TAG, message);
+
     private volatile File cacheRoot;
     /** 写入时持有本对象的锁；openSegment 不持锁读取。 */
     private volatile PrecacheSession current;
@@ -71,6 +82,11 @@ public final class HlsPrecache {
      */
     public static HlsPrecache get() {
         return Holder.INSTANCE;
+    }
+
+    /** 测试用：替换日志出口。 */
+    void setLogger(Logger logger) {
+        this.logger = logger;
     }
 
     /**
@@ -162,6 +178,14 @@ public final class HlsPrecache {
      *        410 没有当前会话或 sessionId 不一致；其他 源站的非 2xx 状态码；502 没有拿到源站响应；500 内部错误。
      */
     public SegmentResponse openSegment(String sessionId, String index) {
+        long start = System.nanoTime();
+        SegmentResponse r = open(sessionId, index);
+        log("seg s=" + sessionId + " i=" + index + " " + r.source + " " + r.status + " "
+                + (System.nanoTime() - start) / 1_000_000 + "ms len=" + r.length);
+        return r;
+    }
+
+    private SegmentResponse open(String sessionId, String index) {
         try {
             if (sessionId == null || !isDecimal(index)) return SegmentResponse.error(400);
             PrecacheSession session = current;
@@ -188,6 +212,7 @@ public final class HlsPrecache {
     private void end(PrecacheSession old) {
         if (old == null) return;
         old.close();
+        logEnd(old);
         deleteInBackground(old.store());
     }
 
@@ -195,7 +220,10 @@ public final class HlsPrecache {
     private synchronized String switchSession(HlsPlaylist playlist, String playlistUrl,
                                               Map<String, String> headers, int port, Object owner) {
         PrecacheSession old = detachCurrent();
-        if (old != null) old.close();
+        if (old != null) {
+            old.close();
+            logEnd(old);
+        }
         File root = cacheRoot;
         boolean reuse = playlist != null && root != null && old != null && old.store().playlistUrl().equals(playlistUrl);
         if (old != null && !reuse) deleteInBackground(old.store());
@@ -206,6 +234,19 @@ public final class HlsPrecache {
         current = new PrecacheSession(id, playlist, headers, store, config, downloader, downloadExecutor);
         currentOwner = owner;
         return rendered;
+    }
+
+    /** 会话结束时打一行统计。命中率 = (hit + join) / (hit + join + miss + forward)，没有请求时为 "-"。 */
+    private void logEnd(PrecacheSession session) {
+        log("session s=" + session.id() + " end: " + session.stats() + " hitRate=" + session.hitRate());
+    }
+
+    /** 日志出错不能影响代理和播放。 */
+    private void log(String message) {
+        try {
+            logger.log(message);
+        } catch (Throwable ignored) {
+        }
     }
 
     private static String segmentUrlPrefix(int port, String id) {

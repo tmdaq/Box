@@ -20,7 +20,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.AbstractMap;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -58,12 +61,14 @@ public class HlsPrecacheTest {
     };
     private HlsPrecache precache;
     private File root;
+    private final List<String> logs = Collections.synchronizedList(new ArrayList<>());
 
     @Before
     public void setUp() {
         root = new File(tmp.getRoot(), HlsPrecache.CACHE_DIR_NAME);
         precache = new HlsPrecache(PrecacheConfig.DEFAULT, origin, executor, Runnable::run);
         precache.setCacheRoot(root);
+        precache.setLogger(logs::add);
     }
 
     @After
@@ -389,5 +394,44 @@ public class HlsPrecacheTest {
 
         assertEquals(410, precache.openSegment(id, "0").status);
         assertFalse(dir.exists());
+    }
+
+    // ---- 命中与未命中日志 ----
+
+    @Test
+    public void eachSegmentRequestIsLoggedWithSourceStatusAndElapsedTime() throws Exception {
+        String id = sessionId(rewrite(URL_A));
+        play(id, 0);
+        awaitIdle();
+        play(id, 1);
+
+        assertEquals(2, logs.size());
+        assertTrue(logs.get(0), logs.get(0).matches("seg s=" + id + " i=0 MISS 200 \\d+ms len=100"));
+        assertTrue(logs.get(1), logs.get(1).matches("seg s=" + id + " i=1 HIT 200 \\d+ms len=100"));
+    }
+
+    @Test
+    public void rejectedRequestIsLoggedWithoutSource() {
+        precache.openSegment("nope", "0");
+
+        assertEquals(1, logs.size());
+        assertTrue(logs.get(0), logs.get(0).matches("seg s=nope i=0 NONE 410 \\d+ms len=0"));
+    }
+
+    @Test
+    public void endingOrReplacingASessionLogsItsHitRate() throws Exception {
+        String a = sessionId(rewrite(URL_A));
+        play(a, 0);
+        awaitIdle();
+        play(a, 1);
+        play(a, 2);
+        logs.clear();
+
+        String b = sessionId(rewrite(URL_B));
+        precache.endSession();
+
+        assertEquals(2, logs.size());
+        assertEquals("session s=" + a + " end: hit=2 join=0 miss=1 forward=0 error=0 hitRate=66%", logs.get(0));
+        assertEquals("session s=" + b + " end: hit=0 join=0 miss=0 forward=0 error=0 hitRate=-", logs.get(1));
     }
 }
