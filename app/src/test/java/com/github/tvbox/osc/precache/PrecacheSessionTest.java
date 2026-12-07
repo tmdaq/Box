@@ -177,6 +177,69 @@ public class PrecacheSessionTest {
         assertEquals("r", origin.lastHeaders(url(0)).get("Referer"));
     }
 
+    // ---- 命中来源与统计 ----
+
+    @Test
+    public void sourceIsMissForOnDemandDownloadAndHitForCommittedSegment() throws Exception {
+        newSession(5);
+
+        SegmentResponse miss = session.open(0);
+        assertEquals(SegmentResponse.Source.MISS, miss.source);
+        readAll(miss.body);
+        eventually("seg0 committed", () -> store.isCommitted(key(0)));
+        SegmentResponse hit = session.open(0);
+
+        assertEquals(SegmentResponse.Source.HIT, hit.source);
+        hit.close();
+        assertEquals("hit=1 join=0 miss=1 forward=0 error=0", session.stats());
+    }
+
+    @Test
+    public void sourceIsJoinWhenThePlayerFollowsARunningPrefetch() throws Exception {
+        CountDownLatch gate = gate();
+        origin.on(url(1)).body(bytes(1)).holdBody(10, gate);
+        newSession(5);
+        play(0);
+        eventually("seg1 prefetch started", () -> origin.requestCount(url(1)) == 1);
+
+        SegmentResponse r = pool.submit(() -> session.open(1)).get(5, TimeUnit.SECONDS);
+        gate.countDown();
+
+        assertEquals(SegmentResponse.Source.JOIN, r.source);
+        r.close();
+    }
+
+    @Test
+    public void sourceIsForwardAfterDegradingAndErrorsAreCounted() throws Exception {
+        File plainFile = tmp.newFile("not-a-dir");
+        store = new SegmentStore(new File(plainFile, "s1"), BASE + "index.m3u8");
+        newSession(20);
+        play(0);
+        awaitIdle();
+
+        SegmentResponse forwarded = session.open(10);
+        origin.on(url(11)).code(404);
+        SegmentResponse failed = session.open(11);
+
+        assertEquals(SegmentResponse.Source.FORWARD, forwarded.source);
+        forwarded.close();
+        assertEquals(SegmentResponse.Source.FORWARD, failed.source);
+        assertEquals(404, failed.status);
+        // 第 0 片的按需下载写盘失败，当场降级并转发，也记作 forward
+        assertEquals("hit=0 join=0 miss=0 forward=3 error=1", session.stats());
+    }
+
+    @Test
+    public void requestToAClosedSessionHasNoSource() {
+        newSession(5);
+        session.close();
+
+        SegmentResponse r = session.open(0);
+
+        assertEquals(410, r.status);
+        assertEquals(SegmentResponse.Source.NONE, r.source);
+    }
+
     @Test
     public void missStreamsBytesBeforeTheDownloadFinishes() throws Exception {
         CountDownLatch gate = gate();

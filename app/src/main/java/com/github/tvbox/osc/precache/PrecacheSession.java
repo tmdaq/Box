@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 一个预缓存会话（design.md D8–D12）：维护锚点，按预缓存窗口调度预缓存下载，处理跳转、回看淘汰、
@@ -42,6 +43,12 @@ final class PrecacheSession implements SegmentDownload.Listener {
     private final Map<Integer, SegmentDownload> downloads = new HashMap<>();
     /** 预缓存失败过的序号，pump 不再重试；播放器请求到时由按需下载再试一次。 */
     private final Set<Integer> prefetchFailed = new HashSet<>();
+    /** 分片请求统计（见 stats()），open 返回前计数。 */
+    private final AtomicInteger hits = new AtomicInteger();
+    private final AtomicInteger joins = new AtomicInteger();
+    private final AtomicInteger misses = new AtomicInteger();
+    private final AtomicInteger forwards = new AtomicInteger();
+    private final AtomicInteger errors = new AtomicInteger();
 
     PrecacheSession(String id, HlsPlaylist playlist, Map<String, String> headers, SegmentStore store,
                     PrecacheConfig config, SegmentDownloader downloader, Executor downloadExecutor) {
@@ -85,15 +92,43 @@ final class PrecacheSession implements SegmentDownload.Listener {
                 forwardOnly = degraded;
             }
             later.run();
-            if (forwardOnly) return forward(seg);
+            if (forwardOnly) return count(forward(seg).from(SegmentResponse.Source.FORWARD));
             Lookup found = lookup(seg);
-            if (found == null) return SegmentResponse.error(410);
-            if (found.response != null) return found.response;
-            if (found.download == null) return forward(seg);
+            if (found == null) return count(SegmentResponse.error(410));
+            if (found.response != null) return count(found.response.from(SegmentResponse.Source.HIT));
+            if (found.download == null) return count(forward(seg).from(SegmentResponse.Source.FORWARD));
             SegmentResponse response = respond(found.download, seg);
-            if (response != null) return response;
+            if (response != null) {
+                return count(response.from(found.started ? SegmentResponse.Source.MISS : SegmentResponse.Source.JOIN));
+            }
         }
-        return SegmentResponse.error(502);
+        return count(SegmentResponse.error(502));
+    }
+
+    /** 按来源计数；非 200 另记一次 error。 */
+    private SegmentResponse count(SegmentResponse r) {
+        switch (r.source) {
+            case HIT: hits.incrementAndGet(); break;
+            case JOIN: joins.incrementAndGet(); break;
+            case MISS: misses.incrementAndGet(); break;
+            case FORWARD: forwards.incrementAndGet(); break;
+            default: break;
+        }
+        if (r.status != 200) errors.incrementAndGet();
+        return r;
+    }
+
+    /** (hit + join) / (hit + join + miss + forward)，取整的百分比，如 "66%"；没有请求时为 "-"。 */
+    String hitRate() {
+        int served = hits.get() + joins.get();
+        int total = served + misses.get() + forwards.get();
+        return total == 0 ? "-" : (served * 100 / total) + "%";
+    }
+
+    /** 本会话分片请求的统计，格式 "hit=1 join=2 miss=3 forward=0 error=0"。线程安全。 */
+    String stats() {
+        return "hit=" + hits.get() + " join=" + joins.get() + " miss=" + misses.get()
+                + " forward=" + forwards.get() + " error=" + errors.get();
     }
 
     /** 不阻塞：标记关闭，取消全部下载。可以重复调用。持会话锁时只做内存操作，取消在锁外进行。 */
@@ -127,10 +162,13 @@ final class PrecacheSession implements SegmentDownload.Listener {
     private static final class Lookup {
         final SegmentResponse response;
         final SegmentDownload download;
+        /** download 是这次查找新开始的按需下载（未命中），而不是加入已经在进行的下载。 */
+        final boolean started;
 
-        Lookup(SegmentResponse response, SegmentDownload download) {
+        Lookup(SegmentResponse response, SegmentDownload download, boolean started) {
             this.response = response;
             this.download = download;
+            this.started = started;
         }
     }
 
@@ -143,6 +181,7 @@ final class PrecacheSession implements SegmentDownload.Listener {
             SegmentResponse hit = openCommitted(seg);
             Deferred later = new Deferred();
             SegmentDownload d = null;
+            boolean started = false;
             boolean committedMeanwhile = false;
             synchronized (this) {
                 if (closed) {
@@ -154,13 +193,14 @@ final class PrecacheSession implements SegmentDownload.Listener {
                     if (d == null || !d.canServe()) {
                         // 查完磁盘、拿到锁之前，下载刚好提交并结束了：再查一次磁盘，不重复下载
                         committedMeanwhile = look == 0 && store.isCommitted(seg.key);
-                        d = committedMeanwhile ? null : startOnDemand(seg);
+                        started = !committedMeanwhile;
+                        d = started ? startOnDemand(seg) : null;
                     }
                 }
                 pump(later);
             }
             later.run();
-            if (!committedMeanwhile) return new Lookup(hit, d);
+            if (!committedMeanwhile) return new Lookup(hit, d, started);
         }
     }
 
@@ -205,7 +245,7 @@ final class PrecacheSession implements SegmentDownload.Listener {
                 return SegmentResponse.error(502);
             case DISK_ERROR:
                 degradeNow();
-                return forward(seg);
+                return forward(seg).from(SegmentResponse.Source.FORWARD);
             case CANCELLED:
                 synchronized (this) {
                     if (closed) return SegmentResponse.error(410);
